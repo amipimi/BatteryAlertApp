@@ -11,11 +11,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.IBinder
-import androidx.core.app.NotificationCompat
 
 class BatteryService : Service() {
 
-    private var hasAlertedForCurrentCycle = false
     private val CHANNEL_ID = "BatteryAlertChannel"
 
     private val batteryReceiver = object : BroadcastReceiver() {
@@ -32,15 +30,23 @@ class BatteryService : Service() {
                 val prefs = getSharedPreferences("BatteryPrefs", Context.MODE_PRIVATE)
                 val targetPercent = prefs.getInt("target_percent", 100)
                 val selectedSound = prefs.getInt("selected_sound", 0)
-
-                updateNotification("סוללה נוכחית: $batteryPct% | יעד להתראה: $targetPercent%")
+                val hasAlerted = prefs.getBoolean("has_alerted_cycle", false)
 
                 if (!isCharging) {
-                    hasAlertedForCurrentCycle = false
-                } else if (batteryPct >= targetPercent && !hasAlertedForCurrentCycle) {
-                    hasAlertedForCurrentCycle = true
-                    SoundPlayer.playSound(selectedSound)
-                    updateNotification("הסוללה הגיעה ל-$batteryPct%! ניתן לנתק מהמטען.")
+                    if (hasAlerted) {
+                        prefs.edit().putBoolean("has_alerted_cycle", false).apply()
+                    }
+                    updateNotification("ממתין לטעינה | סוללה: $batteryPct% (יעד: $targetPercent%)")
+                } else {
+                    if (batteryPct >= targetPercent && !hasAlerted) {
+                        prefs.edit().putBoolean("has_alerted_cycle", true).apply()
+                        SoundPlayer.playSound(selectedSound)
+                        updateNotification("הסוללה הגיעה ל-$batteryPct%! ניתן לנתק מהמטען.")
+                    } else if (hasAlerted) {
+                        updateNotification("היעד הושג ($batteryPct%) | ההתראה הופעלה")
+                    } else {
+                        updateNotification("בטעינה: $batteryPct% | יעד להתראה: $targetPercent%")
+                    }
                 }
             }
         }
@@ -53,9 +59,15 @@ class BatteryService : Service() {
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
+    }
+
     override fun onDestroy() {
         super.onDestroy()
-        unregisterReceiver(batteryReceiver)
+        try {
+            unregisterReceiver(batteryReceiver)
+        } catch (_: Exception) {}
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -75,7 +87,7 @@ class BatteryService : Service() {
         val pendingIntent = PendingIntent.getActivity(
             this, 0, intent, PendingIntent.FLAG_IMMUTABLE
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("התראת סוללה פעילה")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_lock_idle_charging)
