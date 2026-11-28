@@ -15,6 +15,7 @@ import android.os.IBinder
 class BatteryService : Service() {
 
     private val CHANNEL_ID = "BatteryAlertChannel"
+    private val ALERT_CHANNEL_ID = "BatteryReachedChannel"
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -28,38 +29,70 @@ class BatteryService : Service() {
                         status == BatteryManager.BATTERY_STATUS_FULL
 
                 val prefs = getSharedPreferences("BatteryPrefs", Context.MODE_PRIVATE)
-                val targetPercent = prefs.getInt("target_percent", 100)
-                val selectedSound = prefs.getInt("selected_sound", 0)
-                val hasAlerted = prefs.getBoolean("has_alerted_cycle", false)
+                val hidePersistent = prefs.getBoolean("hide_notification", false)
+                val rules = AlertStorage.loadRules(this@BatteryService)
+                val triggeredSet = prefs.getStringSet("triggered_ids", emptySet())?.toMutableSet() ?: mutableSetOf()
 
                 if (!isCharging) {
-                    if (hasAlerted) {
-                        prefs.edit().putBoolean("has_alerted_cycle", false).apply()
+                    if (triggeredSet.isNotEmpty()) {
+                        prefs.edit().remove("triggered_ids").apply()
                     }
-                    updateNotification("ממתין לטעינה | סוללה: $batteryPct% (יעד: $targetPercent%)")
+                    handleNotificationState(hidePersistent, "ממתין לטעינה | סוללה: $batteryPct%")
                 } else {
-                    if (batteryPct >= targetPercent && !hasAlerted) {
-                        prefs.edit().putBoolean("has_alerted_cycle", true).apply()
-                        SoundPlayer.playSound(selectedSound)
-                        updateNotification("הסוללה הגיעה ל-$batteryPct%! ניתן לנתק מהמטען.")
-                    } else if (hasAlerted) {
-                        updateNotification("היעד הושג ($batteryPct%) | ההתראה הופעלה")
-                    } else {
-                        updateNotification("בטעינה: $batteryPct% | יעד להתראה: $targetPercent%")
+                    var newlyTriggeredRule: AlertRule? = null
+
+                    for (rule in rules) {
+                        val ruleKey = "${rule.id}_${rule.percent}"
+                        if (batteryPct >= rule.percent && !triggeredSet.contains(ruleKey)) {
+                            triggeredSet.add(ruleKey)
+                            newlyTriggeredRule = rule
+                        }
+                    }
+
+                    if (newlyTriggeredRule != null) {
+                        prefs.edit().putStringSet("triggered_ids", triggeredSet).apply()
+                        SoundPlayer.playSound(newlyTriggeredRule.soundIndex)
+                        if (hidePersistent) {
+                            showTemporaryAlertNotification("הסוללה הגיעה ל-$batteryPct%!")
+                        } else {
+                            updatePersistentNotification("הסוללה הגיעה ל-$batteryPct%! ניתן לנתק מהמטען.")
+                        }
+                    } else if (!hidePersistent) {
+                        val targetsText = rules.map { "${it.percent}%" }.sorted().joinToString(", ")
+                        updatePersistentNotification("בטעינה: $batteryPct% | יעדים: $targetsText")
                     }
                 }
             }
         }
     }
 
+    private fun handleNotificationState(hidePersistent: Boolean, text: String) {
+        if (hidePersistent) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            startForeground(1, buildPersistentNotification(text))
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
-        startForeground(1, buildNotification("מנטר טעינת סוללה..."))
+        createNotificationChannels()
+        val prefs = getSharedPreferences("BatteryPrefs", Context.MODE_PRIVATE)
+        val hidePersistent = prefs.getBoolean("hide_notification", false)
+        if (!hidePersistent) {
+            startForeground(1, buildPersistentNotification("מנטר טעינת סוללה..."))
+        }
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val prefs = getSharedPreferences("BatteryPrefs", Context.MODE_PRIVATE)
+        val hidePersistent = prefs.getBoolean("hide_notification", false)
+        if (hidePersistent) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            startForeground(1, buildPersistentNotification("מנטר טעינת סוללה..."))
+        }
         return START_STICKY
     }
 
@@ -72,32 +105,50 @@ class BatteryService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun createNotificationChannel() {
-        val channel = NotificationChannel(
+    private fun createNotificationChannels() {
+        val manager = getSystemService(NotificationManager::class.java)
+        val lowChannel = NotificationChannel(
             CHANNEL_ID,
-            "ניטור טעינת סוללה",
+            "ניטור טעינה קבוע",
             NotificationManager.IMPORTANCE_LOW
         )
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(channel)
+        val highChannel = NotificationChannel(
+            ALERT_CHANNEL_ID,
+            "התראת הגעה ליעד סוללה",
+            NotificationManager.IMPORTANCE_HIGH
+        )
+        manager.createNotificationChannel(lowChannel)
+        manager.createNotificationChannel(highChannel)
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildPersistentNotification(text: String): Notification {
         val intent = Intent(this, MainActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(
-            this, 0, intent, PendingIntent.FLAG_IMMUTABLE
-        )
+        val pendingIntent = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("התראת סוללה פעילה")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_charging)
+            .setSmallIcon(R.drawable.ic_launcher)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
     }
 
-    private fun updateNotification(text: String) {
+    private fun updatePersistentNotification(text: String) {
         val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(1, buildNotification(text))
+        manager.notify(1, buildPersistentNotification(text))
+    }
+
+    private fun showTemporaryAlertNotification(text: String) {
+        val intent = Intent(this, MainActivity::class.java)
+        val pendingIntent = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        val notification = Notification.Builder(this, ALERT_CHANNEL_ID)
+            .setContentTitle("התראת סוללה")
+            .setContentText(text)
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .build()
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(2, notification)
     }
 }
